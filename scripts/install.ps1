@@ -90,16 +90,28 @@ function Get-GitHubUrl {
   if ($tag) {
     return "https://github.com/$GitHubRepo/releases/download/$tag/$asset"
   }
-  # GitHub's own shortcut for the newest release; needs no API call.
+  # GitHub looks for this asset on the release marked Latest.
   return "https://github.com/$GitHubRepo/releases/latest/download/$asset"
 }
 
 function Get-GiteeUrl {
+  $releases = "https://gitee.com/$GiteeRepo/releases"
   $tag = Get-NewestCliTag "https://gitee.com/api/v5/repos/$GiteeRepo/releases?per_page=100"
-  # Gitee has no /releases/latest/download shortcut, so a tag we could not
-  # resolve leaves nothing to fall back to.
-  if (-not $tag) { return $null }
-  return "https://gitee.com/$GiteeRepo/releases/download/$tag/$asset"
+  if (-not $tag) {
+    # Read the latest release's redirect when the API is rate-limited. PowerShell
+    # emits a non-terminating error after returning a redirect it did not follow.
+    try {
+      $latest = [uri]"$releases/latest"
+      $response = Invoke-WebRequest -Uri $latest -UserAgent "Mozilla/5.0" -TimeoutSec 20 `
+        -MaximumRedirection 0 -SkipHttpErrorCheck -ErrorAction SilentlyContinue
+      if ($response.StatusCode -lt 300 -or $response.StatusCode -ge 400) { return $null }
+      $redirect = [uri]::new($latest, $response.BaseResponse.Headers.Location)
+      $tag = $redirect.Segments[-1]
+      if ($redirect.AbsoluteUri -cne "$releases/tag/$tag" -or
+          $tag -cnotmatch '^schemaui-cli-v[0-9]+\.[0-9]+\.[0-9]+$') { return $null }
+    } catch { return $null }
+  }
+  return "$releases/download/$tag/$asset"
 }
 
 $urls = @(

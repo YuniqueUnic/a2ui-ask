@@ -102,18 +102,22 @@ github_url() {
   if [ -n "$tag" ]; then
     echo "https://github.com/${GITHUB_REPO}/releases/download/${tag}/${ASSET}"
   else
-    # GitHub's own shortcut for the newest release; needs no API call.
+    # GitHub looks for this asset on the release marked Latest.
     echo "https://github.com/${GITHUB_REPO}/releases/latest/download/${ASSET}"
   fi
 }
 
 gitee_url() {
-  local tag
+  local tag redirect releases="https://gitee.com/${GITEE_REPO}/releases"
   tag="$(newest_cli_tag "https://gitee.com/api/v5/repos/${GITEE_REPO}/releases?per_page=100")" || true
-  # Gitee has no /releases/latest/download shortcut, so a tag we could not
-  # resolve leaves nothing to fall back to.
-  [ -n "$tag" ] || return 1
-  echo "https://gitee.com/${GITEE_REPO}/releases/download/${tag}/${ASSET}"
+  if [ -z "$tag" ]; then
+    # The mirror's latest release redirects to its CLI tag even when the API is rate-limited.
+    redirect="$(curl -fs --no-location --max-time 20 -A 'Mozilla/5.0' \
+      -o /dev/null -w '%{redirect_url}' "$releases/latest" 2>/dev/null)" || return 1
+    tag="${redirect##*/}"
+    [[ "$redirect" == "$releases/tag/$tag" && "$tag" =~ ^schemaui-cli-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  fi
+  echo "$releases/download/${tag}/${ASSET}"
 }
 
 candidate_urls() {

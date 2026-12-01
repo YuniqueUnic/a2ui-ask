@@ -41,9 +41,12 @@ to choose the root. Its default is `CARGO_HOME` or `~/.cargo`.
 
 GitHub first, then the [Gitee mirror](https://gitee.com/Credhat/schemaui). The
 mirror carries the same tags and the same release asset names, and the schemaui
-repo's `cd.yml` mirrors every new release into it, so the two stay equivalent.
-That fallback is what makes the installer usable from mainland China, where
-github.com is unreliable:
+repo's `cd.yml` mirrors every new release into it. Gitee caps a repository's
+attachments, so the mirror keeps binaries for the newest five schemaui-cli
+releases only; the installer always takes the newest one, which both hosts have.
+It reads the newest tag from the Gitee API and, when that API is rate-limited,
+from the mirror's latest-release page. That fallback is what makes the installer
+usable from mainland China, where github.com is unreliable:
 
 ```bash
 bash scripts/install.sh                  # GitHub, then the mirror (default)
@@ -86,7 +89,8 @@ Grab the archive for your platform from the
 (assets are named `schemaui-<target-triple>.tar.gz`, Windows also `.zip`). The
 same file is on the mirror at
 [gitee.com/Credhat/schemaui](https://gitee.com/Credhat/schemaui/releases) under
-the same tag and name — swap the host and keep the path:
+the same tag and name for the newest five releases — swap the host and keep the
+path:
 
 ```
 https://github.com/YuniqueUnic/schemaui/releases/download/<tag>/<asset>
