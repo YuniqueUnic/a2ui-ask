@@ -3,8 +3,8 @@
 
 Built for AI agents, which have no TTY: this script spawns
 `schemaui web --host 0.0.0.0`, prints the form URL, optionally opens the
-user's browser, blocks until the user clicks "Save & Exit", and leaves the
-answer with the project's records by default.
+user's browser, waits for the session to end, and records any submitted answer
+with the project by default.
 
 --schema and --config take engine input specs. Repeat --output to select
 record:<topic>, record:<workspace>/<topic>, a file, or '-' for stdout only.
@@ -24,8 +24,12 @@ Exit codes:
   2  usage error (argparse)
   3  schemaui-cli missing or too old (requires 0.10.0 or later)
   4  timed out waiting for the user (no answer committed)
-  5  schemaui exited non-zero (bind failure, Ctrl+C abort, ...)
+  5  session or output failure
   6  schema/config input problem
+  130  cancelled ("Exit without saving" with no prior save, or Ctrl+C in the terminal)
+
+On exit 130, ask in chat whether to continue and wait for a reply. On exit 6,
+fix the input and rerun. For any other non-zero exit, fall back to plain text.
 
 schemaui enforces --timeout and shows a countdown in the form. The wrapper
 kills an engine that overruns its deadline and grace period.
@@ -37,6 +41,7 @@ import argparse
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -49,6 +54,7 @@ EXIT_NO_BINARY = 3
 EXIT_TIMEOUT = 4
 EXIT_SESSION_FAILED = 5
 EXIT_BAD_INPUT = 6
+EXIT_CANCELLED = 130
 
 # Exit code schemaui uses when a session's own deadline fires. Deliberately
 # distinct from 1 so "nobody answered" is not confused with "the run failed".
@@ -130,7 +136,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         prog="ask",
         description=__doc__.splitlines()[0],
         epilog="Agents: relay SCHEMAUI_URL to the user in chat, then block on "
-        "this command. Any non-zero exit means: fall back to plain text.",
+        "this command. On exit 130, ask in chat whether to continue and wait for a reply. "
+        "On exit 6, fix the input and rerun. For any other non-zero exit, fall back to plain text.",
     )
     parser.add_argument(
         "--schema",
@@ -235,9 +242,9 @@ def announce(url: str, answer: str | None, open_browser: bool) -> None:
     if open_browser:
         opened = webbrowser.open(local)
         note = "opened in your browser" if opened else "could not auto-open a browser"
-        print(f"Form ready at {local} ({note}); waiting for Save & Exit...", flush=True)
+        print(f"Form ready at {local} ({note}).", flush=True)
     else:
-        print(f"Form ready at {local}; waiting for Save & Exit...", flush=True)
+        print(f"Form ready at {local}", flush=True)
 
 
 def run_session(
@@ -301,9 +308,10 @@ def run_session(
                 announced = True
         code = proc.wait()
     except KeyboardInterrupt:
-        proc.terminate()
+        if proc.poll() is None:
+            proc.terminate()
         proc.wait()
-        return EXIT_SESSION_FAILED, announced
+        raise
     finally:
         if watchdog is not None:
             watchdog.cancel()
@@ -314,6 +322,8 @@ def run_session(
             "grace period. Session killed. Fall back to plain-text questions.", file=sys.stderr,
         )
         return EXIT_TIMEOUT, announced
+    if code in (EXIT_CANCELLED, -signal.SIGINT):
+        return EXIT_CANCELLED, announced
     if not announced:
         if bind_failed:
             return EXIT_SESSION_FAILED, False
@@ -400,4 +410,14 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        status = main()
+    except KeyboardInterrupt:
+        status = EXIT_CANCELLED
+    if status == EXIT_CANCELLED:
+        print(
+            "The user closed the form without submitting. Nothing was saved. "
+            "Do not assume the recommended answers. Ask in chat whether to continue.",
+            file=sys.stderr,
+        )
+    raise SystemExit(status)

@@ -29,6 +29,15 @@ successful submission, the payload appears once in the engine's format, followed
 by `SCHEMAUI_RESULT` when there is a file. Engine diagnostics go to stderr.
 `SCHEMAUI_BIN` selects the executable.
 
+**Save & Exit** submits the current valid form. **Exit without saving** returns
+the last value explicitly saved in this session. If the user has not saved
+anything, the launcher exits 130 without an answer or record. Pressing Ctrl+C in
+the launcher's terminal also exits 130. On exit 130, ask in chat whether the
+user wants to continue and wait for their reply. The recommendations remain
+unconfirmed. On exit 6, fix the schema or config and rerun. For any other
+non-zero launcher exit, fall back to plain text. Closing the browser tab alone
+leaves the session running until its deadline.
+
 ## Raw CLI
 
 ```bash
@@ -41,9 +50,9 @@ schemaui web --schema examples/env-schema.json --config examples/env-defaults.js
   `Session closes automatically in <budget>` when `--timeout` is set.
 - **Port 8787 busy:** stderr says `failed to bind … Address already in use`;
   rerun with `--port 0` and read the URL line.
-- **Exit codes:** 0 saved, 4 deadline reached with nothing written, 1 any error,
-  including a rejected schema (the message names the field). `--timeout 0` means
-  no deadline.
+- **Exit codes:** 0 submitted, 4 deadline reached, 130 cancelled without
+  submitting, 1 for other errors, including a rejected schema (the message names
+  the field). `--timeout 0` means no deadline.
 - **Never use `schemaui tui`** from an agent: there is no terminal to draw on.
 
 ## Theming

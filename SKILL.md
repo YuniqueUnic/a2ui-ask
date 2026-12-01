@@ -18,9 +18,8 @@ description: >
 You write a draft-07 JSON Schema that describes the questions. `scripts/ask.py`
 serves it as a web form through the
 [schemaui](https://github.com/YuniqueUnic/schemaui) engine, prints the URL,
-waits until the user clicks **Save & Exit**, then echoes the submitted answer.
-By default, schemaui keeps the question and answer together in the workspace
-records.
+waits for the user to finish, then echoes any submitted answer. By default,
+schemaui keeps the question and answer together in the workspace records.
 
 ## Contract
 
@@ -28,11 +27,14 @@ records.
    terminal UI renders nowhere and hangs.
 2. **Say it before you block.** The message that starts the form gives the user
    the URL, the time budget, and the answer path when one is printed.
-3. **Wait for the submission.** Read the answer from the printed file path or,
-   for a stdout-only run, from the script output.
-4. **Never abort the task over a form.** Exit 6 means fix the schema and run
-   again; any other non-zero exit means ask in plain text (see
-   [Fallback](#fallback-plain-text)) and say that you fell back.
+3. **Wait for the submission.** **Save & Exit** submits the current answer.
+   **Exit without saving** returns the last answer explicitly saved in this
+   session, or exits 130 if there was no save. After exit 0, read the answer
+   from the printed file path or, for a stdout-only run, from the script output.
+4. **Never abort the task over a form.** On exit 130, ask in chat whether the
+   user wants to continue and wait for their reply. The recommended answers are
+   still unconfirmed. On exit 6, fix the schema or config and rerun. For any
+   other non-zero exit, [fall back to plain text](#fallback-plain-text).
 5. **Ask only what only the user can decide.** Check the code, git history and
    `"$(schemaui record-dir)/answers"` first. Pass `--config record:<topic>` to
    prefill the last answer.
@@ -152,13 +154,14 @@ input.
 
 ## Exit codes
 
-| Code | Meaning                                         | Do                                                                                                                                         |
-| ---- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| 0    | answer submitted                                | read the answer and continue                                                                                                               |
-| 3    | engine missing or too old                       | offer `bash scripts/install.sh` or `pwsh scripts/install.ps1` (`--source gitee` / `-Source gitee` behind a blocked github.com), then rerun |
-| 4    | timed out, no answer saved                      | fall back to plain text, or rerun with a longer `--timeout` if the user wants the form                                                     |
-| 5    | cancelled or failed                             | fall back to plain text                                                                                                                    |
-| 6    | bad input: schema or config rejected/unreadable | fix it from the error message and rerun                                                                                                    |
+| Code | Meaning                                         | Do                                                                                                                                               |
+| ---- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 0    | answer submitted                                | read the answer and continue                                                                                                                     |
+| 3    | engine missing or too old                       | fall back to plain text. Offer `bash scripts/install.sh` or `pwsh scripts/install.ps1` (`--source gitee` / `-Source gitee` if GitHub is blocked) |
+| 4    | timed out, no answer saved                      | fall back to plain text, or rerun with a longer `--timeout` if the user wants the form                                                           |
+| 5    | session or output failed                        | fall back to plain text                                                                                                                          |
+| 6    | bad input: schema or config rejected/unreadable | fix it from the error message and rerun                                                                                                          |
+| 130  | user cancelled without submitting an answer     | leave recommendations unconfirmed. Ask in chat whether to continue and wait for the reply                                                        |
 
 ## Fallback: plain text
 
