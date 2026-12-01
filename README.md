@@ -151,6 +151,10 @@ python3 scripts/ask.py \
 2. You edit the form (live validation) and click **Save & Exit**.
 3. The answer prints to stdout. `SCHEMAUI_RESULT` gives the saved answer's path.
 
+Choose **Exit without saving** to leave your current edits behind. If you
+already clicked **Save** in this session, the script returns that saved answer.
+Otherwise it exits with code 130 and records nothing.
+
 That's the whole loop. From now on your agent runs the same command whenever it
 needs a decision — you get a form instead of an interrogation.
 
@@ -168,8 +172,9 @@ without Python: `bash scripts/ask.sh --schema …`.
   edit an answer that is itself a diagram.
 - Always leaves an `other` option with a free-text box, so you are never forced
   into a wrong choice.
-- Falls back to plain-text questions when the form cannot run, and never stalls
-  the task.
+- If you leave without submitting, the agent asks in chat whether to continue.
+  It fixes a rejected schema or config and retries. For other failures it asks
+  the questions in plain text.
 
 The agent-facing rules live in [`SKILL.md`](./SKILL.md); the control catalogue
 in [`references/controls.md`](./references/controls.md); the script contract,

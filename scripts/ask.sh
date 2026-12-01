@@ -16,6 +16,12 @@ TITLE=""
 DESCRIPTION=""
 outputs=()
 
+cancel() {
+  echo "The user closed the form without submitting. Nothing was saved. Do not assume the recommended answers. Ask in chat whether to continue." >&2
+  exit 130
+}
+trap cancel INT
+
 usage() {
   cat <<'EOF'
 Usage: ask.sh --schema SPEC [options]
@@ -31,6 +37,10 @@ Usage: ask.sh --schema SPEC [options]
   --open|--no-open    open the form in a browser (default) or just announce the URL
   --force             overwrite existing answers
   --theme CSS         stylesheet layered over the web UI
+
+Exit 130 means "Exit without saving" with no prior save, or Ctrl+C in the terminal.
+On exit 130, ask in chat whether to continue and wait for a reply. On exit 6,
+fix the input and rerun. For any other non-zero exit, fall back to plain text.
 EOF
 }
 
@@ -124,7 +134,7 @@ cleanup() {
   rmdir "$scratch"
 }
 trap cleanup EXIT
-trap 'exit 5' INT TERM
+trap 'exit 5' TERM
 mkfifo "$scratch/stderr"
 
 run_session() {
@@ -140,7 +150,8 @@ run_session() {
   set -- "$@" "${output_args[@]}"
 
   if [ "$replay_input" -eq 1 ]; then
-    "$@" < <(printf '%s' "$input") 2>"$scratch/stderr" &
+    # Open the FIFO before the short-lived input writer can interrupt the open.
+    "$@" 2>"$scratch/stderr" < <(printf '%s' "$input") &
   else
     "$@" <&0 2>"$scratch/stderr" &
   fi
@@ -178,7 +189,7 @@ run_session() {
       fi
       [ -z "$answer" ] || echo "SCHEMAUI_ANSWER=$answer"
       open_browser "$local_url"
-      echo "Form ready at $local_url; waiting for Save & Exit..."
+      echo "Form ready at $local_url"
     fi
   done < "$scratch/stderr"
   wait "$child" || code=$?
@@ -192,6 +203,7 @@ run_session() {
     echo "schemaui exceeded its ${TIMEOUT}s deadline and ${TIMEOUT_GRACE}s grace period. Session killed." >&2
     return 4
   fi
+  [ "$code" -ne 130 ] || cancel
   if [ -z "$url" ]; then
     [ "$bind_failed" -eq 0 ] || return 7
     echo "schemaui rejected the schema or --config (see the error above). Fix it and ask again." >&2

@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -122,6 +123,11 @@ LAUNCHERS = [
         ),
         id="shell",
     ),
+]
+
+ALL_LAUNCHERS = [
+    *LAUNCHERS,
+    pytest.param([PWSH, "-NoProfile", "-File", str(ROOT / "scripts/ask.ps1")], marks=needs_pwsh, id="powershell"),
 ]
 
 
@@ -279,14 +285,15 @@ def _post_first(url: str, paths: tuple[str, ...], body: bytes):
     raise last  # type: ignore[misc]
 
 
-def drive_session(url: str, payload: dict) -> None:
-    """Play the role of the user: load the session, then Save & Exit."""
+def drive_session(url: str, payload: dict, *, commit: bool = True) -> dict:
+    """Load the form, then request Save & Exit or Exit without saving."""
     url = url.rstrip("/")
     with _get_first(url, ("/api/v1/session", "/api/session")) as resp:
         assert resp.status == 200
-    body = json.dumps({"data": payload, "commit": True}).encode()
+    body = json.dumps({"data": payload, "commit": commit}).encode()
     with _post_first(url, ("/api/v1/exit", "/api/exit"), body) as resp:
         assert resp.status == 200
+        return json.load(resp)
 
 
 @needs_binary
@@ -586,18 +593,21 @@ def test_e2e_cjk_title_survives_a_non_utf8_locale(tmp_path: Path):
 
 
 @needs_binary
-@pytest.mark.parametrize("launcher", LAUNCHERS)
-def test_e2e_timeout_kills_session(tmp_path: Path, launcher: list[str]):
+@pytest.mark.parametrize("launcher", ALL_LAUNCHERS)
+@pytest.mark.parametrize("ending", [
+    "timeout",
+    "exit-without-saving",
+    pytest.param("interrupt", marks=pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX SIGINT")),
+])
+def test_e2e_session_without_an_answer(tmp_path: Path, launcher: list[str], ending: str):
     proc = subprocess.Popen(
         [
             *launcher,
-            "--schema",
-            str(EXAMPLE_SCHEMA),
-            "--port",
-            "0",
+            "--schema", str(EXAMPLE_SCHEMA),
+            "--config", str(EXAMPLE_DEFAULTS),
+            "--port", "0",
             "--no-open",
-            "--timeout",
-            "2",
+            "--timeout", "2" if ending == "timeout" else "15",
         ],
         cwd=tmp_path,
         stdout=subprocess.PIPE,
@@ -605,15 +615,31 @@ def test_e2e_timeout_kills_session(tmp_path: Path, launcher: list[str]):
         text=True,
         encoding="utf-8",
     )
-    read_until(proc, "SCHEMAUI_URL=")
-    assert proc.wait(timeout=15) == ask.EXIT_TIMEOUT
-    stderr = proc.stderr.read() if proc.stderr else ""
-    assert not list((tmp_path / "records").glob("*/answers/*"))
-    # The engine should have ended the session at its own deadline. If the
-    # wrapper's backstop had to kill it instead, the user never saw a countdown
-    # and the two messages differ -- so assert on which one was printed.
-    assert "no answer was committed" in stderr, stderr
-    assert "session killed" not in stderr, stderr
+    try:
+        url = read_until(proc, "SCHEMAUI_URL=").strip().split("=", 1)[1]
+        if ending == "exit-without-saving":
+            assert drive_session(url, ANSWER, commit=False)["outcome"] == "cancelled"
+        elif ending == "interrupt":
+            proc.send_signal(signal.SIGINT)
+        stdout, stderr = proc.communicate(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert "SCHEMAUI_RESULT=" not in stdout
+    assert not any(p.is_file() for p in (tmp_path / "records").rglob("*"))
+    if ending == "timeout":
+        assert proc.returncode == ask.EXIT_TIMEOUT
+        # The engine's own deadline expired before the wrapper's watchdog.
+        assert "no answer was committed" in stderr and "session killed" not in stderr, stderr
+    else:
+        assert proc.returncode == ask.EXIT_CANCELLED, stderr
+        guidance = (
+            "The user closed the form without submitting. Nothing was saved. "
+            "Do not assume the recommended answers. Ask in chat whether to continue."
+        )
+        assert stderr.splitlines().count(guidance) == 1, stderr
+        assert not any(line.lstrip().startswith("{") for line in stdout.splitlines()), stdout
 
 
 @needs_binary
@@ -665,10 +691,7 @@ def test_e2e_timeout_is_announced_on_stderr(tmp_path: Path, launcher: list[str])
 
 
 @needs_binary
-@pytest.mark.parametrize("launcher", [
-    *LAUNCHERS,
-    pytest.param([PWSH, "-NoProfile", "-File", str(ROOT / "scripts/ask.ps1")], marks=needs_pwsh, id="powershell"),
-])
+@pytest.mark.parametrize("launcher", ALL_LAUNCHERS)
 @pytest.mark.parametrize("destinations", [
     pytest.param([], id="default-record"),
     pytest.param(["-"], id="stdout"),

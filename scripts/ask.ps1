@@ -1,6 +1,8 @@
 <#
 .SYNOPSIS
   Ask structured questions in a schemaui web form and echo the submitted answer.
+  On exit 130, ask in chat whether to continue and wait for a reply. On exit 6,
+  fix the input and rerun. For any other non-zero exit, fall back to plain text.
 .DESCRIPTION
   -Schema and -Config take engine input specs. Repeat -Output to combine a
   record:<topic>, record:<workspace>/<topic>, file, or stdout (-). The default
@@ -8,7 +10,8 @@
   SCHEMAUI_URL and, for a wildcard host, SCHEMAUI_LAN_URL identify the form.
   SCHEMAUI_ANSWER and SCHEMAUI_RESULT identify the record or first output file.
   Exit codes: 0 success, 2 usage, 3 missing or old engine, 4 timeout,
-  5 session failed, 6 invalid input.
+  5 session failed, 6 invalid input, 130 cancelled ("Exit without saving" with no prior save,
+  or Ctrl+C in the terminal).
 .EXAMPLE
   Get-Content schema.json -Raw | pwsh ask.ps1 -Schema - -Output record:deploy -Output out.json
 #>
@@ -31,59 +34,6 @@ param(
 $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $false
 $grace = 30
-$destinations = @()
-for ($i = 0; $i -lt $Remaining.Count; $i += 2) {
-  if ($Remaining[$i] -notmatch '^--?output$' -or $i + 1 -ge $Remaining.Count) {
-    [Console]::Error.WriteLine("expected -Output DEST, got $($Remaining[$i])")
-    exit 2
-  }
-  $destinations += $Remaining[$i + 1]
-}
-
-$name = if ($env:SCHEMAUI_BIN) { $env:SCHEMAUI_BIN } else { "schemaui" }
-$command = Get-Command -Name $name -CommandType Application -ErrorAction SilentlyContinue
-if (-not $command) {
-  [Console]::Error.WriteLine("schemaui binary not found (set SCHEMAUI_BIN or install schemaui-cli).")
-  exit 3
-}
-$binary = $command.Source
-& $binary record-dir --help *> $null
-if ($LASTEXITCODE -ne 0) {
-  [Console]::Error.WriteLine("Upgrade to schemaui-cli 0.10.0 or later using pwsh scripts/install.ps1.")
-  exit 3
-}
-
-if (-not $destinations.Count) {
-  $topic = $Title
-  if (-not $topic -and (Test-Path -LiteralPath $Schema -PathType Leaf -ErrorAction SilentlyContinue)) {
-    $topic = [IO.Path]::GetFileNameWithoutExtension($Schema)
-  }
-  $slug = ("$topic".ToLowerInvariant() -creplace '[^a-z0-9]+', '-').Trim('-')
-  if (-not $slug) { $slug = "question" }
-  $destinations = @("record:$slug")
-}
-$outputArgs = @()
-$firstFile = $null
-$hasStdout = $false
-foreach ($dest in $destinations) {
-  if ($dest -eq "-") {
-    if ($hasStdout) { continue }
-    $hasStdout = $true
-  } elseif (-not $dest.StartsWith("record:", [StringComparison]::Ordinal)) {
-    if ($null -eq $firstFile) { $firstFile = $dest }
-    $parent = Split-Path -LiteralPath $dest
-    if ($parent) { [void][IO.Directory]::CreateDirectory($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($parent)) }
-  }
-  $outputArgs += @("-o", $dest)
-}
-if (-not $hasStdout) { $outputArgs += @("-o", "-") }
-
-# Keep piped input replayable if the preferred port is busy. Port 0 needs no copy.
-$replay = $null
-if ($Port -ne 0 -and ($Schema -eq "-" -or $Config -eq "-")) {
-  $replay = [IO.MemoryStream]::new()
-  [Console]::OpenStandardInput().CopyTo($replay)
-}
 
 function Get-LanUrl([string]$Url) {
   if ($Url -notmatch "://(0\.0\.0\.0|\[::\])") { return $null }
@@ -105,8 +55,16 @@ function Open-Browser([string]$Url) {
 }
 
 function Get-WaitMilliseconds($Clock, [long]$Budget) {
-  # PowerShell 7.0's Process.WaitForExit accepts a signed 32-bit interval.
-  return [int][Math]::Min([int]::MaxValue, [Math]::Max(0L, $Budget - $Clock.ElapsedMilliseconds))
+  # Short waits let PowerShell stop the pipeline on Ctrl+C while the child is idle.
+  if ($Budget -eq 0) { return 200 }
+  return [int][Math]::Min(200L, [Math]::Max(0L, $Budget - $Clock.ElapsedMilliseconds))
+}
+
+function Copy-InputStream([IO.Stream]$Source, [IO.Stream]$Destination) {
+  $copy = $Source.CopyToAsync($Destination)
+  # A pipe can block at either end. Yield so Ctrl+C can interrupt the transfer.
+  while (-not ([IAsyncResult]$copy).AsyncWaitHandle.WaitOne(200)) { }
+  $null = $copy.GetAwaiter().GetResult()
 }
 
 function Invoke-SchemauiSession([int]$BindPort) {
@@ -129,19 +87,19 @@ function Invoke-SchemauiSession([int]$BindPort) {
   try {
     if ($null -ne $replay) {
       $replay.Position = 0
-      try { $replay.CopyTo($proc.StandardInput.BaseStream) }
+      try { Copy-InputStream $replay $proc.StandardInput.BaseStream }
       catch [IO.IOException] { }  # The child's diagnostics report an input rejection.
-      finally { $proc.StandardInput.Close() }
+      $proc.StandardInput.Close()
     }
     $clock = [Diagnostics.Stopwatch]::StartNew()
-    $budgetMs = ($Timeout + $grace) * 1000L
+    $budgetMs = if ($Timeout -gt 0) { ($Timeout + $grace) * 1000L } else { 0L }
     $url = $null
     $recordAnswer = $null
     $answer = $firstFile
     $bindFailed = $false
     :diagnostics while ($true) {
       $lineTask = $proc.StandardError.ReadLineAsync()
-      while ($Timeout -gt 0 -and -not $lineTask.IsCompleted) {
+      while (-not $lineTask.IsCompleted) {
         $remaining = Get-WaitMilliseconds $clock $budgetMs
         if ($remaining -eq 0) { break diagnostics }
         $null = $lineTask.Wait($remaining)
@@ -161,11 +119,11 @@ function Invoke-SchemauiSession([int]$BindPort) {
         if ($null -ne $recordAnswer) { $answer = $recordAnswer }
         if ($null -ne $answer) { [Console]::WriteLine("SCHEMAUI_ANSWER=$answer") }
         Open-Browser $localUrl
-        [Console]::WriteLine("Form ready at $localUrl; waiting for Save & Exit...")
+        [Console]::WriteLine("Form ready at $localUrl")
       } elseif ($line -match 'failed to bind|address (already )?in use') { $bindFailed = $true }
     }
 
-    while ($Timeout -gt 0 -and -not $proc.HasExited) {
+    while (-not $proc.HasExited) {
       $remaining = Get-WaitMilliseconds $clock $budgetMs
       if ($remaining -eq 0) {
         $proc.Kill()
@@ -176,6 +134,7 @@ function Invoke-SchemauiSession([int]$BindPort) {
       $null = $proc.WaitForExit($remaining)
     }
     $proc.WaitForExit()
+    if ($proc.ExitCode -eq 130) { return 130 }
     if (-not $url) {
       if ($bindFailed) { return 7 }
       [Console]::Error.WriteLine("schemaui rejected the schema or --config (see the error above). Fix it and ask again.")
@@ -194,13 +153,96 @@ function Invoke-SchemauiSession([int]$BindPort) {
       [Console]::WriteLine("SCHEMAUI_RESULT=$answer")
     }
     return 0
-  } finally { $proc.Dispose() }
+  } finally {
+    if (-not $proc.HasExited) {
+      $proc.Kill()
+      $proc.WaitForExit()
+    }
+    $proc.Dispose()
+  }
 }
 
-$code = Invoke-SchemauiSession $Port
-if ($code -eq 7 -and $Port -ne 0) {
-  [Console]::Error.WriteLine("Port $Port unavailable; retrying with a random free port.")
-  $code = Invoke-SchemauiSession 0
+function Invoke-Ask {
+  $destinations = @()
+  for ($i = 0; $i -lt $Remaining.Count; $i += 2) {
+    if ($Remaining[$i] -notmatch '^--?output$' -or $i + 1 -ge $Remaining.Count) {
+      [Console]::Error.WriteLine("expected -Output DEST, got $($Remaining[$i])")
+      return 2
+    }
+    $destinations += $Remaining[$i + 1]
+  }
+
+  $name = if ($env:SCHEMAUI_BIN) { $env:SCHEMAUI_BIN } else { "schemaui" }
+  $command = Get-Command -Name $name -CommandType Application -ErrorAction SilentlyContinue
+  if (-not $command) {
+    [Console]::Error.WriteLine("schemaui binary not found (set SCHEMAUI_BIN or install schemaui-cli).")
+    return 3
+  }
+  $binary = $command.Source
+  & $binary record-dir --help *> $null
+  if ($LASTEXITCODE -ne 0) {
+    [Console]::Error.WriteLine("Upgrade to schemaui-cli 0.10.0 or later using pwsh scripts/install.ps1.")
+    return 3
+  }
+
+  if (-not $destinations.Count) {
+    $topic = $Title
+    if (-not $topic -and (Test-Path -LiteralPath $Schema -PathType Leaf -ErrorAction SilentlyContinue)) {
+      $topic = [IO.Path]::GetFileNameWithoutExtension($Schema)
+    }
+    $slug = ("$topic".ToLowerInvariant() -creplace '[^a-z0-9]+', '-').Trim('-')
+    if (-not $slug) { $slug = "question" }
+    $destinations = @("record:$slug")
+  }
+  $outputArgs = @()
+  $firstFile = $null
+  $hasStdout = $false
+  foreach ($dest in $destinations) {
+    if ($dest -eq "-") {
+      if ($hasStdout) { continue }
+      $hasStdout = $true
+    } elseif (-not $dest.StartsWith("record:", [StringComparison]::Ordinal)) {
+      if ($null -eq $firstFile) { $firstFile = $dest }
+      $parent = Split-Path -LiteralPath $dest
+      if ($parent) { [void][IO.Directory]::CreateDirectory($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($parent)) }
+    }
+    $outputArgs += @("-o", $dest)
+  }
+  if (-not $hasStdout) { $outputArgs += @("-o", "-") }
+
+  # Keep piped input replayable if the preferred port is busy. Port 0 needs no copy.
+  $replay = $null
+  if ($Port -ne 0 -and ($Schema -eq "-" -or $Config -eq "-")) {
+    $replay = [IO.MemoryStream]::new()
+    Copy-InputStream ([Console]::OpenStandardInput()) $replay
+  }
+
+  $code = Invoke-SchemauiSession $Port
+  if ($code -eq 7 -and $Port -ne 0) {
+    [Console]::Error.WriteLine("Port $Port unavailable; retrying with a random free port.")
+    $code = Invoke-SchemauiSession 0
+  }
+  if ($code -eq 7) { $code = 5 }
+  return $code
 }
-if ($code -eq 7) { $code = 5 }
-exit $code
+
+# PowerShell can stop a pipeline without running a catch block. The finally
+# block still runs, including when Ctrl+C interrupts a managed child wait.
+$status = 130
+try {
+  $status = Invoke-Ask
+} catch {
+  $status = 1
+  throw
+} finally {
+  if ($status -eq 130) {
+    [Console]::Error.WriteLine("The user closed the form without submitting. Nothing was saved. Do not assume the recommended answers. Ask in chat whether to continue.")
+    $global:LASTEXITCODE = 130
+    # An interrupted pwsh -File otherwise exits 0. Nested callers own their host.
+    if ($Host.Name -eq "ConsoleHost" -and -not $MyInvocation.Line -and
+        [Environment]::GetCommandLineArgs() -notcontains "-NoExit") {
+      $Host.SetShouldExit(130)
+    }
+  }
+}
+exit $status

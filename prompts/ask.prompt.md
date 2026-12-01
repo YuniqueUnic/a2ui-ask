@@ -23,12 +23,16 @@ a browser form, not chat:
 3. In the same message, tell the user the printed `SCHEMAUI_URL`, the time
    budget, and the `SCHEMAUI_ANSWER` path when printed.
 4. Block until the script exits. Exit 0: read the submitted answer from the
-   named file or stdout. Exit 6: fix the schema from the error and rerun. Exit
-   3: offer `bash <a2ui-ask>/scripts/install.sh` (`--source gitee` behind a
-   blocked github.com). Other exits: ask the same questions in one plain-text
-   message, collect the reply, and save recorded answers under
+   named file or stdout. Choosing **Exit without saving** with no prior save, or
+   pressing Ctrl+C in the launcher's terminal, exits 130. Ask in chat whether
+   the user wants to continue and wait for their reply. The recommendations have
+   not been accepted. On exit 6, fix the schema or config and rerun. For any
+   other non-zero exit, ask the same questions in one plain-text message,
+   collect the reply, and save recorded answers under
    `"$(schemaui record-dir)/answers"` using the topic, timestamp, and reply
-   format. For stdout-only questions keep the reply in chat.
+   format. For stdout-only questions keep the reply in chat. On exit 3, also
+   offer `bash <a2ui-ask>/scripts/install.sh` (`--source gitee` if GitHub is
+   blocked).
 5. Before asking, check the code and prior records. Use
    `--config record:<topic>` to prefill the latest answer or
    `--schema record:<topic>` to repeat the question.
