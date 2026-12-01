@@ -4,7 +4,7 @@
 
 .DESCRIPTION
   Strategy order (auto mode):
-    1. schemaui already on PATH          -> report and exit 0
+    1. a compatible schemaui on PATH     -> report and exit 0
     2. prebuilt zip from GitHub releases -> ~\AppData\Local\Programs\schemaui\bin
     3. the same asset from the Gitee mirror, when GitHub is unreachable
     4. cargo binstall schemaui-cli       -> prebuilt via cargo
@@ -36,10 +36,16 @@ $GiteeRepo = "Credhat/schemaui"
 
 function Say([string]$Msg)  { [Console]::WriteLine("[a2ui-ask install] $Msg") }
 function Fail([string]$Msg) { [Console]::Error.WriteLine("[a2ui-ask install] ERROR: $Msg"); exit 1 }
+function Test-RecordEngine([string]$Path) {
+  if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+  $PSNativeCommandUseErrorActionPreference = $false
+  & $Path record-dir --help *> $null
+  return $LASTEXITCODE -eq 0
+}
 
 # --- 0. already installed? -------------------------------------------------
-$existing = Get-Command schemaui -ErrorAction SilentlyContinue
-if ($existing) {
+$existing = Get-Command schemaui -CommandType Application -ErrorAction SilentlyContinue
+if (Test-RecordEngine $existing.Source) {
   Say "schemaui is already installed: $($existing.Source)"
   exit 0
 }
@@ -129,7 +135,8 @@ function Install-Download {
         $bin = Get-ChildItem -Path $tmp -Recurse -Filter "schemaui.exe" | Select-Object -First 1
         if ($bin) {
           New-Item -ItemType Directory -Force -Path $Dir | Out-Null
-          Copy-Item $bin.FullName (Join-Path $Dir "schemaui.exe") -Force
+          $script:installed = Join-Path $Dir "schemaui.exe"
+          Copy-Item $bin.FullName $installed -Force
           return $true
         }
       } catch { }
@@ -143,19 +150,24 @@ function Install-Download {
 
 function Install-Scoop {
   if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) { return $false }
-  scoop install https://raw.githubusercontent.com/$GitHubRepo/main/packaging/scoop/schemaui-cli.json
-  return ($LASTEXITCODE -eq 0)
+  scoop install https://raw.githubusercontent.com/$GitHubRepo/main/packaging/scoop/schemaui-cli.json | Out-Host
+  if ($LASTEXITCODE -ne 0) { return $false }
+  $script:installed = Join-Path (scoop prefix schemaui-cli) "schemaui.exe"
+  $script:usedScoop = $true
+  return $true
 }
 
 function Install-Cargo {
+  $root = $env:CARGO_INSTALL_ROOT ?? $env:CARGO_HOME ?? (Join-Path $HOME ".cargo")
   if (Get-Command cargo-binstall -ErrorAction SilentlyContinue) {
-    cargo binstall schemaui-cli --no-confirm
+    cargo binstall schemaui-cli --root $root --no-confirm | Out-Host
   } elseif (Get-Command cargo -ErrorAction SilentlyContinue) {
-    cargo install schemaui-cli
+    cargo install schemaui-cli --root $root | Out-Host
   } else {
     return $false
   }
-  return ($LASTEXITCODE -eq 0)
+  $script:installed = Join-Path $root "bin/schemaui.exe"
+  return $LASTEXITCODE -eq 0
 }
 
 $ok = $false
@@ -168,17 +180,23 @@ switch ($Method) {
 if (-not $ok) { Fail "all methods failed. See install.md for manual options." }
 
 # --- 4. verify + PATH ------------------------------------------------------
-if (-not (Get-Command schemaui -ErrorAction SilentlyContinue)) {
+if (-not (Test-RecordEngine $installed)) { Fail "$installed cannot run record-dir; schemaui-cli 0.10.0 or later is required" }
+$installed = (Get-Item -LiteralPath $installed).FullName
+Say "installed: $installed"
+$onPath = (Get-Command schemaui -CommandType Application -ErrorAction SilentlyContinue).Source
+$Dir = Split-Path -Parent $installed
+if (-not $onPath) {
   $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
   if (($userPath -split ";") -notcontains $Dir) {
     [Environment]::SetEnvironmentVariable("Path", "$userPath;$Dir", "User")
     Say "added $Dir to your user PATH (restart the terminal to pick it up)"
   }
   $env:Path = "$env:Path;$Dir"
-}
-if (Get-Command schemaui -ErrorAction SilentlyContinue) {
-  Say "installed: $((Get-Command schemaui).Source)"
-} else {
-  Fail "installation finished but schemaui is not runnable"
+} elseif ($onPath -ne $installed) {
+  # Scoop's normal PATH entry is a shim for the executable in the app directory.
+  $target = if ($usedScoop) { scoop which schemaui 2>$null }
+  if (-not $target -or (Get-Item -LiteralPath $target -ErrorAction SilentlyContinue).FullName -ne $installed) {
+    [Console]::Error.WriteLine("WARNING: PATH selects $onPath. Put $Dir first to use $installed.")
+  }
 }
 Say "done. Try: schemaui web --schema <schema.json> --port 8787 -o answer.json"

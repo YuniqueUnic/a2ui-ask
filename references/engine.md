@@ -1,42 +1,41 @@
 # The engine underneath
 
 `scripts/ask.py` and its twins wrap `schemaui web`. They pick the port, open the
-browser, enforce the timeout, write the answer file, and map failures to the
-exit codes in [SKILL.md](../SKILL.md#exit-codes). Reach for this page only when
-the scripts cannot run, or when you need theming or a custom frontend.
+browser, relay the answers, and map failures to the
+[script exit codes](../SKILL.md#exit-codes).
 
 ## Script contract
 
 ```text
-ask.py --schema PATH|- [--config PATH] [--title T] [--description D]
-       [--topic SLUG] [--output PATH] [--host 0.0.0.0] [--port 8787]
-       [--timeout 300] [--open|--no-open] [--stdout-echo] [--force]
-       [--theme CSS]
+ask.py --schema SPEC [--config SPEC] [--title T] [--description D]
+       [--output DEST]... [--host 0.0.0.0] [--port 8787]
+       [--timeout 300] [--open|--no-open] [--force] [--theme CSS]
 ```
 
-Stdout, flushed in this order: `SCHEMAUI_URL=…`, `SCHEMAUI_LAN_URL=…` (only for
-wildcard binds), `SCHEMAUI_ANSWER=…`, the answer JSON, then
-`SCHEMAUI_RESULT=<path>`. The engine's own messages go to stderr. `SCHEMAUI_BIN`
-overrides where the script looks for the engine. A busy port is retried once on
-a random free port; a schema the engine rejects is not retried and exits 6.
+The default output is `record:<topic>`. The title or local schema filename
+supplies the topic, falling back to `question`. Repeat `--output` to combine
+destinations. `--output -` alone keeps the answer on stdout. Pass schema and
+config specs directly to the engine, including `-` for stdin,
+`--schema record:<topic>` to ask the same question again, or
+`--config record:<topic>` to prefill the latest answer. Run
+`schemaui record-dir` to locate the current workspace. See the
+[engine's endpoint reference](https://github.com/YuniqueUnic/schemaui/blob/main/docs/en/cli_usage.md)
+for workspace selection, `SCHEMAUI_HOME`, and formats.
+
+The script prints `SCHEMAUI_URL`, then `SCHEMAUI_LAN_URL` when a wildcard bind
+has a LAN address. When the answer has a file destination, `SCHEMAUI_ANSWER`
+announces the first record answer or, if there is no record, the first file. On
+successful submission, the payload appears once in the engine's format, followed
+by `SCHEMAUI_RESULT` when there is a file. Engine diagnostics go to stderr.
+`SCHEMAUI_BIN` selects the executable.
 
 ## Raw CLI
 
 ```bash
-mkdir -p .schemaui/schemas .schemaui/answers
-schemaui web \
-  --host 0.0.0.0 --port 8787 \
-  --schema .schemaui/schemas/<topic>-<timestamp>.json \
-  --config <defaults.json> \
-  --title "<question summary>" \
-  --timeout 300 \
-  --force \
-  -o .schemaui/answers/<topic>-<timestamp>.json
+schemaui web --schema examples/env-schema.json --config examples/env-defaults.json \
+  --title "Deployment config" --port 8787 --timeout 300 -o record:deploy-config -o -
 ```
 
-- **Put `-o` last.** It takes every token after it as a destination; add stdout
-  with `-o <file> -` only when the answer is small and your runtime shows tool
-  output live.
 - **Read stderr for the URL and deadline.** The engine prints
   `<title> schemaui UI available at http://<addr>/`, then
   `Session closes automatically in <budget>` when `--timeout` is set.
@@ -52,9 +51,7 @@ schemaui web \
 The web UI is built on design tokens, and a plain stylesheet overrides them. No
 build step and no `!important` are needed. Pass it with the script's
 `--theme PATH` (raw CLI: `--web-theme PATH`); the engine serves it at
-`/api/v1/theme.css` on top of its own styles. The script probes the engine
-first; a build without `--web-theme` skips the stylesheet with a note instead of
-failing.
+`/api/v1/theme.css` on top of its own styles.
 
 Tokens worth overriding (the Tailwind v4 `@theme` block in schemaui's
 `web/ui/src/styles/globals.css`): `--color-primary`,

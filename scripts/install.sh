@@ -2,7 +2,7 @@
 # Install the schemaui engine (schemaui-cli) — auto-detecting installer.
 #
 # Strategy order (auto mode):
-#   1. schemaui already on PATH        -> report and exit 0
+#   1. a compatible schemaui on PATH   -> report and exit 0
 #   2. prebuilt binary from GitHub releases (fast, no toolchain needed)
 #   3. the same asset from the Gitee mirror, when GitHub is unreachable
 #   4. cargo binstall schemaui-cli     -> prebuilt via cargo
@@ -37,6 +37,7 @@ done
 
 say()  { echo "[a2ui-ask install] $*"; }
 fail() { echo "[a2ui-ask install] ERROR: $*" >&2; exit 1; }
+supports_records() { [ -x "$1" ] && "$1" record-dir --help </dev/null >/dev/null 2>&1; }
 
 case "$SOURCE" in
   auto|github|gitee) ;;
@@ -44,8 +45,9 @@ case "$SOURCE" in
 esac
 
 # --- 0. already installed? -------------------------------------------------
-if command -v schemaui >/dev/null 2>&1; then
-  say "schemaui is already installed: $(command -v schemaui)"
+on_path="$(command -v schemaui || true)"
+if supports_records "$on_path"; then
+  say "schemaui is already installed: $on_path"
   exit 0
 fi
 
@@ -149,9 +151,10 @@ install_download() {
       && tar -xzf "$tmp/$ASSET" -C "$tmp"; then
       bin="$(find "$tmp" -name schemaui -type f -not -name '*.tar.gz' | head -1)"
       if [ -n "$bin" ]; then
-        mkdir -p "$INSTALL_DIR"
-        cp "$bin" "$INSTALL_DIR/schemaui"
-        chmod +x "$INSTALL_DIR/schemaui"
+        mkdir -p "$INSTALL_DIR" || return 1
+        cp "$bin" "$INSTALL_DIR/schemaui" || return 1
+        chmod +x "$INSTALL_DIR/schemaui" || return 1
+        installed="$INSTALL_DIR/schemaui"
         return 0
       fi
     fi
@@ -162,17 +165,20 @@ install_download() {
 
 install_brew() {
   command -v brew >/dev/null 2>&1 || return 1
-  brew install YuniqueUnic/schemaui/schemaui
+  brew install YuniqueUnic/schemaui/schemaui || return 1
+  installed="$(brew --prefix YuniqueUnic/schemaui/schemaui)/bin/schemaui"
 }
 
 install_cargo() {
+  local root="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}"
   if command -v cargo-binstall >/dev/null 2>&1; then
-    cargo binstall schemaui-cli --no-confirm
+    cargo binstall schemaui-cli --root "$root" --no-confirm || return 1
   elif command -v cargo >/dev/null 2>&1; then
-    cargo install schemaui-cli
+    cargo install schemaui-cli --root "$root" || return 1
   else
     return 1
   fi
+  installed="$root/bin/schemaui"
 }
 
 case "$METHOD" in
@@ -186,16 +192,12 @@ case "$METHOD" in
 esac
 
 # --- 4. verify -------------------------------------------------------------
-if command -v schemaui >/dev/null 2>&1; then
-  say "installed: $(command -v schemaui)"
-elif [ -x "$INSTALL_DIR/schemaui" ]; then
-  say "installed to $INSTALL_DIR/schemaui"
-  case ":$PATH:" in
-    *":$INSTALL_DIR:"*) ;;
-    *) say "NOTE: $INSTALL_DIR is not on your PATH — add it, e.g.:"
-       say "  export PATH=\"$INSTALL_DIR:\$PATH\"" ;;
-  esac
-else
-  fail "installation finished but schemaui is not runnable"
+supports_records "$installed" || fail "$installed cannot run record-dir; schemaui-cli 0.10.0 or later is required"
+say "installed: $installed"
+on_path="$(command -v schemaui || true)"
+if [ -z "$on_path" ]; then
+  say "Add $(dirname "$installed") to PATH to run schemaui."
+elif ! [[ "$on_path" -ef "$installed" ]]; then
+  echo "WARNING: PATH selects $on_path. Put $(dirname "$installed") first to use $installed." >&2
 fi
 say "done. Try: schemaui web --schema <schema.json> --port 8787 -o answer.json"

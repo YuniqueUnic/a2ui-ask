@@ -7,8 +7,8 @@ description: >
   a JSON Schema; the bundled script serves it with the schemaui web engine
   (sliders, ranges, colour pickers, segmented and radio options, conditional
   fields, Mermaid/SVG/Markdown figures on questions and options), opens the
-  browser, blocks until the user saves, and writes the answers to
-  .schemaui/answers/. Trigger phrases: "give me a form", "ask me via form",
+  browser, waits for submission, and echoes the answer. By default each workspace
+  keeps its own records. Trigger phrases: "give me a form", "ask me via form",
   "configure", "I need to choose", "grill me", "a2ui", "给我个表单", "配置一下",
   "用表单问我", "问我几个问题", "拷问我".
 ---
@@ -18,22 +18,24 @@ description: >
 You write a draft-07 JSON Schema that describes the questions. `scripts/ask.py`
 serves it as a web form through the
 [schemaui](https://github.com/YuniqueUnic/schemaui) engine, prints the URL,
-waits until the user clicks **Save & Exit**, and leaves the answers in
-`.schemaui/answers/<topic>-<timestamp>.json`.
+waits until the user clicks **Save & Exit**, then echoes the submitted answer.
+By default, schemaui keeps the question and answer together in the workspace
+records.
 
 ## Contract
 
 1. **Browser form, never a terminal prompt.** Your process has no TTY, so a
    terminal UI renders nowhere and hangs.
 2. **Say it before you block.** The message that starts the form gives the user
-   the URL, the time budget, and the answer file path.
-3. **Block on the script, then read the answer file.** The file is the record,
-   not the chat.
+   the URL, the time budget, and the answer path when one is printed.
+3. **Wait for the submission.** Read the answer from the printed file path or,
+   for a stdout-only run, from the script output.
 4. **Never abort the task over a form.** Exit 6 means fix the schema and run
    again; any other non-zero exit means ask in plain text (see
    [Fallback](#fallback-plain-text)) and say that you fell back.
 5. **Ask only what only the user can decide.** Check the code, git history and
-   `.schemaui/answers/` first, and pass a relevant past answer as `--config`.
+   `"$(schemaui record-dir)/answers"` first. Pass `--config record:<topic>` to
+   prefill the last answer.
 
 ## Steps
 
@@ -41,29 +43,33 @@ waits until the user clicks **Save & Exit**, and leaves the answers in
    [Writing the schema](#writing-the-schema). One form covers one cluster of
    related decisions: not one form per question, and not a serial interview in
    chat.
-2. **Run the script** from this skill's directory. Pipe the schema in; the
-   script keeps a copy under `.schemaui/schemas/` for the audit trail:
+2. **Run the script from the project you are working in.** schemaui files the
+   record under the workspace of the current directory, so call the script by
+   its absolute path instead of `cd`-ing into this skill. Use
+   `--output record:<topic>` to name the record or
+   `--output record:<workspace>/<topic>` for another project. With no explicit
+   destination, the topic comes from the title or schema filename, falling back
+   to `question`. Use `--output -` to receive the answer without saving a
+   record.
 
    ```bash
-   python3 scripts/ask.py --schema - --topic deploy-config \
+   python3 <skill-dir>/scripts/ask.py --schema - --output record:deploy-config \
      --title "Deployment config" --description "Decides the staging rollout" \
      --timeout 600 <<'EOF'
    { "type": "object", "properties": { "…": {} }, "required": ["…"] }
    EOF
    ```
 
-   Without Python, `bash scripts/ask.sh` and `pwsh scripts/ask.ps1` take the
-   same flags. On a remote or headless machine add `--no-open` and relay
-   `SCHEMAUI_LAN_URL` or the forwarded URL. For sensitive answers bind
-   `--host 127.0.0.1` and ask remote users to tunnel first
-   (`ssh -L 8787:localhost:8787 <host>`).
-3. **Relay what the script prints** (`SCHEMAUI_URL=…`), for example: "Form ready
-   at http://localhost:8787. You have about 10 minutes; the form counts down and
-   closes itself, saving nothing, when time runs out. Answers go to
-   `.schemaui/answers/deploy-config-….json`." Size `--timeout` to the form; the
-   default is 300 seconds.
-4. **Read the answers** after exit 0 (`SCHEMAUI_RESULT=<path>`) and cite field
-   paths: "`environment = staging`, `replicas = 3`". When a field holds
+   Without Python, `bash <skill-dir>/scripts/ask.sh` and
+   `pwsh <skill-dir>/scripts/ask.ps1` take the same flags. On a remote or
+   headless machine add `--no-open` and relay `SCHEMAUI_LAN_URL` or the
+   forwarded URL. For sensitive answers bind `--host 127.0.0.1` and ask remote
+   users to tunnel first (`ssh -L 8787:localhost:8787 <host>`).
+3. **Relay `SCHEMAUI_URL` and the deadline.** When the script prints
+   `SCHEMAUI_ANSWER`, give the user that path as well. The default time budget
+   is 300 seconds. A timed-out form leaves the answer uncommitted.
+4. **Read the answers** after exit 0 from `SCHEMAUI_RESULT` or stdout and cite
+   field paths: "`environment = staging`, `replicas = 3`". When a field holds
    `其他`/`other`, the real answer is in its `<field>_custom` sibling. Read a
    conditional field only when its `x-visible-when` rule holds: hiding a field
    does not remove its value.
@@ -142,25 +148,26 @@ The engine rejects:
 - an `x-content` or option figure with an empty `source`.
 
 A slider or range missing a bound is not an error; it falls back to a plain
-input. Controls need schemaui-cli 0.8 or later and figures 0.9 or later; older
-builds ignore the hints and show plain inputs.
+input.
 
 ## Exit codes
 
 | Code | Meaning                                         | Do                                                                                                                                         |
 | ---- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| 0    | answers written                                 | read the file and continue                                                                                                                 |
-| 3    | engine missing                                  | offer `bash scripts/install.sh` or `pwsh scripts/install.ps1` (`--source gitee` / `-Source gitee` behind a blocked github.com), then rerun |
-| 4    | timed out, nothing saved                        | fall back to plain text, or rerun with a longer `--timeout` if the user wants the form                                                     |
+| 0    | answer submitted                                | read the answer and continue                                                                                                               |
+| 3    | engine missing or too old                       | offer `bash scripts/install.sh` or `pwsh scripts/install.ps1` (`--source gitee` / `-Source gitee` behind a blocked github.com), then rerun |
+| 4    | timed out, no answer saved                      | fall back to plain text, or rerun with a longer `--timeout` if the user wants the form                                                     |
 | 5    | cancelled or failed                             | fall back to plain text                                                                                                                    |
 | 6    | bad input: schema or config rejected/unreadable | fix it from the error message and rerun                                                                                                    |
 
 ## Fallback: plain text
 
 When the form cannot run, ask the same questions in one message, numbered, each
-with its recommended answer, and ask for a JSON reply. Save the reply to
-`.schemaui/answers/<topic>-manual-<YYYYMMDD-HHMMSS>.json` so manual answers
-share the audit trail.
+with its recommended answer, and ask for a structured reply. For a recorded
+question, save the reply in `"$(schemaui record-dir)/answers"` as
+`<topic>-<YYYYMMDD-HHMMSS>.<format>` using local time and the reply's format. If
+the engine is unavailable, keep the reply in chat until the record directory can
+be resolved. Honor an explicit file or stdout destination.
 
 ## More
 
