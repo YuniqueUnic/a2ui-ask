@@ -4,47 +4,44 @@
 Built for AI agents, which have no TTY: this script spawns
 `schemaui web --host 0.0.0.0`, prints the form URL, optionally opens the
 user's browser, blocks until the user clicks "Save & Exit", and leaves the
-answer JSON at a stable path under `.schemaui/answers/`.
+answer with the project's records by default.
 
-Stdout contract (each line printed flushed, in order):
+--schema and --config take engine input specs. Repeat --output to select
+record:<topic>, record:<workspace>/<topic>, a file, or '-' for stdout only.
+The default topic comes from the title or schema filename, or 'question'.
+
+Stdout contract:
   SCHEMAUI_URL=http://127.0.0.1:8787/        URL to open on this machine
   SCHEMAUI_LAN_URL=http://192.168.1.5:8787/  LAN URL (only for wildcard hosts)
-  SCHEMAUI_ANSWER=.schemaui/answers/<topic>-<timestamp>.json
-  <answer JSON payload>                      echoed once the session finishes,
-                                             unless --stdout-echo already made
-                                             schemaui print it
-  SCHEMAUI_RESULT=<same answer path>         final line on success
+  SCHEMAUI_ANSWER=<path>                     record answer or first output file
+  <answer payload>                           echoed once on success
+  SCHEMAUI_RESULT=<path>                     same file, after a successful save
+
+Stdout-only runs omit the two file markers.
 
 Exit codes:
-  0  success, answer file written
+  0  success, answer emitted
   2  usage error (argparse)
-  3  schemaui binary not found
+  3  schemaui-cli missing or too old (requires 0.10.0 or later)
   4  timed out waiting for the user (no answer committed)
   5  schemaui exited non-zero (bind failure, Ctrl+C abort, ...)
   6  schema/config input problem
 
-`--timeout` is enforced by schemaui itself when the installed build supports it,
-so the user sees a live countdown in the form instead of the form going dead
-under them. The wrapper keeps only a backstop for an engine that never returns.
+schemaui enforces --timeout and shows a countdown in the form. The wrapper
+kills an engine that overruns its deadline and grace period.
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import os
-import queue
 import re
-import shlex
 import shutil
-import signal
 import socket
 import subprocess
 import sys
 import threading
-import time
 import webbrowser
-from datetime import datetime
 from pathlib import Path
 
 EXIT_OK = 0
@@ -67,7 +64,8 @@ DEFAULT_TIMEOUT = 300
 TIMEOUT_GRACE = 30.0
 WILDCARD_HOSTS = {"0.0.0.0", "::"}
 URL_PARTS = re.compile(r"^(https?://)(\[[0-9a-fA-F:]+\]|[^:/]+)(:\d+)?(/.*)?$")
-URL_IN_TEXT = re.compile(r"https?://[^\s\"'<>]+")
+URL_IN_TEXT = re.compile(r"schemaui (?:web )?UI available at (https?://\S+)")
+RECORD_ANSWER = "schemaui: record answer "
 # The engine's wording for a busy port ("failed to bind web listener",
 # "Address already in use"); Windows and Linux phrase the OS error differently.
 BIND_FAILURE = re.compile(r"failed to bind|address (already )?in use", re.IGNORECASE)
@@ -79,9 +77,9 @@ def slugify(topic: str) -> str:
 
 
 def extract_url(text: str) -> str | None:
-    """Pull the first HTTP URL out of a schemaui stderr line."""
+    """Read the server's URL announcement, ignoring URLs in diagnostics or titles."""
     match = URL_IN_TEXT.search(text)
-    return match.group(0) if match else None
+    return match.group(1) if match else None
 
 
 def _split_url(url: str) -> tuple[str, str, str, str] | None:
@@ -127,29 +125,6 @@ def lan_url(url: str) -> str | None:
     return f"{scheme}{lan_ip}{port}{path}"
 
 
-def build_paths(topic: str, now: datetime | None = None) -> tuple[Path, Path]:
-    """Return (schema_path, answer_path) under .schemaui/ for this question."""
-    stamp = (now or datetime.now()).strftime("%Y%m%d-%H%M%S")
-    base = Path(".schemaui")
-    name = f"{slugify(topic)}-{stamp}.json"
-    return base / "schemas" / name, base / "answers" / name
-
-
-def find_binary() -> str | None:
-    override = os.environ.get("SCHEMAUI_BIN")
-    if override:
-        # A whole command, not just a path: "python3 wrapper.py" is the only
-        # way to point at a non-executable script, and it must survive
-        # supports_native_timeout, which runs `[binary, "--help"]` against the
-        # string verbatim. A bare name still resolves through PATH.
-        if shutil.which(override.split()[0]):
-            return override
-        if Path(override).is_file():
-            return override
-        return shutil.which(override)  # allow a bare command name
-    return shutil.which("schemaui")
-
-
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="ask",
@@ -160,19 +135,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--schema",
         required=True,
-        help="question schema path, or '-' to read draft-07 JSON from stdin "
-        "(persisted under .schemaui/schemas/ for the audit trail)",
+        help="schema input: file, URL, inline schema, record:<topic>, or '-' for stdin",
     )
-    parser.add_argument("--config", help="optional defaults file (JSON/YAML/TOML)")
+    parser.add_argument("--config", help="defaults input, including record:<topic> for the last answer")
     parser.add_argument("--title", help="title shown at the top of the form")
     parser.add_argument("--description", help="one-line context under the title")
     parser.add_argument(
-        "--topic",
-        help="slug used to name .schemaui files (default: title or schema name)",
-    )
-    parser.add_argument(
-        "--output",
-        help="answer file (default: .schemaui/answers/<topic>-<timestamp>.json)",
+        "--output", action="append", metavar="DEST",
+        help="answer destination: record:<topic>, record:<workspace>/<topic>, file, or '-' "
+        "for stdout. Repeat to combine. Default: record:<title or schema filename>.",
     )
     parser.add_argument(
         "--host",
@@ -191,7 +162,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         type=int,
         default=DEFAULT_TIMEOUT,
         help=f"seconds to wait for the user, 0 = forever (default: {DEFAULT_TIMEOUT}); "
-        "the form counts the remaining time down when schemaui supports it",
+        "the form shows the remaining time",
     )
     parser.add_argument(
         "--open",
@@ -207,106 +178,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="do not open a browser (remote/headless runs; print the URL only)",
     )
     parser.add_argument(
-        "--stdout-echo",
-        action="store_true",
-        help="also pass '-o -' so schemaui echoes the result JSON to stdout",
-    )
-    parser.add_argument(
         "--force", action="store_true", help="overwrite an existing answer file"
     )
     parser.add_argument(
         "--theme",
         help="CSS file layered over the web UI's design tokens (--color-*/--radius-*); "
-        "served at /api/v1/theme.css (schemaui ≥ 0.16; silently skipped on older builds)",
+        "served at /api/v1/theme.css",
     )
     return parser.parse_args(argv)
 
 
-def resolve_schema(spec: str, schema_path: Path) -> Path:
-    """Return a real schema file path, persisting stdin schemas first."""
-    if spec != "-":
-        path = Path(spec)
-        if not path.is_file():
-            raise FileNotFoundError(f"schema file not found: {spec}")
-        return path
-    payload = sys.stdin.read()
-    json.loads(payload)  # fail fast on invalid JSON
-    schema_path.parent.mkdir(parents=True, exist_ok=True)
-    schema_path.write_text(payload, encoding="utf-8")
-    return schema_path
-
-
-def supports_native_timeout(binary: str) -> bool:
-    """Whether this schemaui build understands `--timeout`.
-
-    Probed rather than assumed: a2ui-ask runs against whatever schemaui happens
-    to be on PATH, and passing a flag an older build does not have would turn a
-    working setup into a hard failure. The cost is one `--help` per run.
-
-    `binary` may be a whole command ("python3 wrapper.py" — the only way to
-    reach a script through a non-executable filesystem), so it is split the
-    same way the spawn will do it. On Windows the script path stays one token
-    (`posix=False` keeps backslash paths intact) and the shell-less spawn then
-    fails with OSError for a #!/bin/sh file, which lands on the False return —
-    the same answer a genuinely unhelpful binary gets.
-    """
-    try:
-        argv = shlex.split(binary, posix=(os.name != "nt"))
-    except ValueError:
-        return False
-    try:
-        proc = subprocess.run(
-            [*argv, "--help"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return "--timeout" in (proc.stdout + proc.stderr)
-
-
-def supports_web_theme(binary: str) -> bool:
-    """Whether this schemaui build understands `--web-theme`.
-
-    Same probe discipline as `supports_native_timeout`: one `--help`, no
-    assumptions. Introduced after the v1 API, so any engine new enough for
-    the versioned routes almost certainly has it — but the probe costs
-    nothing and keeps ancient builds working.
-    """
-    try:
-        argv = shlex.split(binary, posix=(os.name != "nt"))
-    except ValueError:
-        return False
-    try:
-        proc = subprocess.run(
-            [*argv, "--help"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return "--web-theme" in (proc.stdout + proc.stderr)
-
-
-def build_command(
-    binary: str,
-    args: argparse.Namespace,
-    schema: Path,
-    answer: Path,
-    port: int,
-    native_timeout: bool,
-    web_theme: bool = False,
-) -> list[str]:
-    # NOTE: `-o` is greedy (clap `num_args = 1..` + hyphen values): it swallows
-    # every following token, including later flags. Every other flag must come
-    # before the single trailing `-o`, and extra destinations follow it
-    # space-separated (`-o file -`), never as a repeated flag.
+def build_command(binary: str, args: argparse.Namespace, port: int) -> list[str]:
     cmd = [
         binary,
         "web",
@@ -315,7 +197,7 @@ def build_command(
         "--port",
         str(port),
         "--schema",
-        str(schema),
+        args.schema,
     ]
     if args.config:
         cmd += ["--config", args.config]
@@ -323,27 +205,33 @@ def build_command(
         cmd += ["--title", args.title]
     if args.description:
         cmd += ["--description", args.description]
-    # Let the engine own the deadline when it can: it is the only side that can
-    # show the user a countdown, and it refuses to write a half-filled answer.
-    if args.timeout > 0 and native_timeout:
+    if args.timeout > 0:
         cmd += ["--timeout", str(args.timeout)]
     if args.force:
         cmd += ["--force"]
-    if args.theme and web_theme:
+    if args.theme:
         cmd += ["--web-theme", str(args.theme)]
-    cmd += ["-o", str(answer)]
-    if args.stdout_echo:
-        cmd.append("-")
+    # The engine writes the payload once, using the same format for every destination.
+    has_stdout = False
+    for dest in args.output:
+        if dest == "-":
+            if has_stdout:
+                continue
+            has_stdout = True
+        cmd += ["-o", dest]
+    if not has_stdout:
+        cmd += ["-o", "-"]
     return cmd
 
 
-def announce(url: str, answer: Path, open_browser: bool) -> None:
+def announce(url: str, answer: str | None, open_browser: bool) -> None:
     local = localize_url(url)
     print(f"SCHEMAUI_URL={local}", flush=True)
     lan = lan_url(url)
     if lan:
         print(f"SCHEMAUI_LAN_URL={lan}", flush=True)
-    print(f"SCHEMAUI_ANSWER={answer}", flush=True)
+    if answer is not None:
+        print(f"SCHEMAUI_ANSWER={answer}", flush=True)
     if open_browser:
         opened = webbrowser.open(local)
         note = "opened in your browser" if opened else "could not auto-open a browser"
@@ -353,7 +241,7 @@ def announce(url: str, answer: Path, open_browser: bool) -> None:
 
 
 def run_session(
-    cmd: list[str], args: argparse.Namespace, answer: Path, native_timeout: bool
+    cmd: list[str], args: argparse.Namespace, replay: bytes | None
 ) -> tuple[int, bool]:
     """Spawn schemaui, relay stderr, announce the URL, block until done.
 
@@ -363,84 +251,71 @@ def run_session(
     """
     proc = subprocess.Popen(
         cmd,
-        stdout=None if args.stdout_echo else subprocess.DEVNULL,
+        stdin=subprocess.PIPE if replay is not None else None,
         stderr=subprocess.PIPE,
         text=True,
-        # schemaui writes UTF-8, and its first stderr line echoes the form
-        # title. Decoding that with the platform's default codec (cp1252 on
-        # Windows, ascii under LC_ALL=C) raises UnicodeDecodeError on the
-        # title's first non-ASCII byte, which kills the pump thread below —
-        # the URL is never relayed, no answer is committed, and the run fails
-        # with nothing on screen to explain why. Pin the codec instead.
+        # Engine diagnostics and titles are UTF-8 even under a non-UTF-8 locale.
         encoding="utf-8",
         errors="replace",
     )
-    announced = False
-    pre_announce: list[str] = []
-    if args.timeout <= 0:
-        deadline = None
-    elif native_timeout:
-        # The engine ends the session at args.timeout on its own; this is only
-        # a backstop for an engine that never returns.
-        deadline = time.monotonic() + args.timeout + TIMEOUT_GRACE
-    else:
-        # No engine-side deadline, so the wrapper is the only thing enforcing
-        # one.
-        deadline = time.monotonic() + args.timeout
+    expired = False
+
+    def kill_overrun() -> None:
+        nonlocal expired
+        if proc.poll() is None:
+            expired = True
+            proc.kill()
+
+    watchdog = None
+    if args.timeout > 0:
+        watchdog = threading.Timer(args.timeout + TIMEOUT_GRACE, kill_overrun)
+        watchdog.start()
+
+    answer = next((d for d in args.output if d != "-" and not d.startswith("record:")), None)
+    record_answer = None
+    announced = bind_failed = False
     assert proc.stderr is not None
-
-    # Pump stderr on a thread: a blocking readline() would otherwise prevent
-    # the deadline check below from ever running once the server goes quiet.
-    lines: queue.Queue[str | None] = queue.Queue()
-
-    def pump() -> None:
-        for line in proc.stderr:
-            lines.put(line)
-        lines.put(None)
-
-    threading.Thread(target=pump, daemon=True).start()
-
     try:
-        while True:
-            if deadline is not None and time.monotonic() > deadline:
-                proc.kill()
-                if native_timeout:
-                    print(
-                        f"schemaui did not exit within {TIMEOUT_GRACE:.0f}s of "
-                        f"its {args.timeout}s deadline; killed. "
-                        "Fall back to plain-text questions.",
-                        file=sys.stderr,
-                    )
-                else:
-                    print(
-                        f"Timed out after {args.timeout}s waiting for the user; "
-                        "session killed. Fall back to plain-text questions.",
-                        file=sys.stderr,
-                    )
-                return EXIT_TIMEOUT, announced
+        if replay is not None:
+            assert proc.stdin is not None
             try:
-                line = lines.get(timeout=0.1)
-            except queue.Empty:
-                if proc.poll() is not None:
-                    break
-                continue
-            if line is None:
-                break
+                with proc.stdin:
+                    proc.stdin.buffer.write(replay)
+            except BrokenPipeError:
+                pass  # The engine reports why it rejected the input.
+        for line in proc.stderr:
             sys.stderr.write(line)
             sys.stderr.flush()
-            if not announced:
-                pre_announce.append(line)
-                url = extract_url(line)
-                if url:
-                    announce(url, answer, args.open_browser)
-                    announced = True
+            if announced:
+                continue
+            if line.startswith(RECORD_ANSWER):
+                if record_answer is None:
+                    record_answer = line[len(RECORD_ANSWER):].rstrip("\r\n")
+                continue
+            if BIND_FAILURE.search(line):
+                bind_failed = True
+            url = extract_url(line)
+            if url:
+                answer = record_answer or answer
+                announce(url, answer, args.open_browser)
+                announced = True
         code = proc.wait()
     except KeyboardInterrupt:
-        proc.send_signal(signal.SIGINT)
+        proc.terminate()
         proc.wait()
         return EXIT_SESSION_FAILED, announced
+    finally:
+        if watchdog is not None:
+            watchdog.cancel()
+            watchdog.join()
+    if expired:
+        print(
+            f"schemaui exceeded its {args.timeout}s deadline and {TIMEOUT_GRACE:.0f}s "
+            "grace period. Session killed. Fall back to plain-text questions.", file=sys.stderr,
+        )
+        return EXIT_TIMEOUT, announced
     if not announced:
-        if BIND_FAILURE.search("".join(pre_announce)):
+        if bind_failed:
             return EXIT_SESSION_FAILED, False
         # Any other early exit is the engine refusing the input; a retry on
         # another port would only hit the same error.
@@ -464,21 +339,17 @@ def run_session(
             file=sys.stderr,
         )
         return EXIT_SESSION_FAILED, True
+    if answer is not None:
+        if not Path(answer).is_file():
+            print(f"answer file missing: {answer}", file=sys.stderr)
+            return EXIT_SESSION_FAILED, True
+        print(f"SCHEMAUI_RESULT={answer}", flush=True)
     return EXIT_OK, True
 
 
 def force_utf8_stdio() -> None:
-    """Pin our own stdio to UTF-8 instead of the platform's default codec.
-
-    Every string crossing these streams is user text in the user's own
-    language: the form title, a schema piped in with `--schema -`, the answer
-    payload echoed back. A Windows console defaults to cp1252, where printing
-    Chinese raises UnicodeEncodeError and a piped schema is decoded and
-    re-encoded into mojibake; stdout is also the contract agents read, and
-    they expect UTF-8. UTF-8 encodes every character, so the error handler
-    only has to absorb a lone surrogate rather than raise.
-    """
-    for stream in (sys.stdin, sys.stdout, sys.stderr):
+    """Keep URL markers, paths and engine diagnostics readable in any locale."""
+    for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is not None:
             reconfigure(encoding="utf-8", errors="replace")
@@ -488,7 +359,7 @@ def main(argv: list[str] | None = None) -> int:
     force_utf8_stdio()
     args = parse_args(argv or sys.argv[1:])
 
-    binary = find_binary()
+    binary = shutil.which(os.environ.get("SCHEMAUI_BIN") or "schemaui")
     if not binary:
         print(
             "schemaui binary not found (set SCHEMAUI_BIN or install schemaui-cli). "
@@ -497,70 +368,34 @@ def main(argv: list[str] | None = None) -> int:
         )
         return EXIT_NO_BINARY
 
-    topic = args.topic or args.title or Path(args.schema).stem
-    schema_path, answer_path = build_paths(topic)
-    answer = Path(args.output) if args.output else answer_path
-
-    try:
-        schema = resolve_schema(args.schema, schema_path)
-    except FileNotFoundError as err:
-        print(f"{err}. Fall back to plain-text questions.", file=sys.stderr)
-        return EXIT_BAD_INPUT
-    except (json.JSONDecodeError, OSError) as err:
+    if subprocess.run([binary, "record-dir", "--help"], stdin=subprocess.DEVNULL,
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
         print(
-            f"invalid schema on stdin: {err}. Fall back to plain-text questions.",
-            file=sys.stderr,
+            "Upgrade to schemaui-cli 0.10.0 or later using bash scripts/install.sh "
+            "or pwsh scripts/install.ps1.", file=sys.stderr,
         )
-        return EXIT_BAD_INPUT
-    if args.config and not Path(args.config).is_file():
-        print(f"config file not found: {args.config}", file=sys.stderr)
-        return EXIT_BAD_INPUT
+        return EXIT_NO_BINARY
 
-    answer.parent.mkdir(parents=True, exist_ok=True)
+    if args.output is None:
+        name = args.title or (Path(args.schema).stem if os.path.isfile(args.schema) else "")
+        args.output = [f"record:{slugify(name)}"]
+    for dest in args.output:
+        if dest != "-" and not dest.startswith("record:"):
+            try:
+                Path(dest).parent.mkdir(parents=True, exist_ok=True)
+            except OSError as err:
+                print(f"cannot create output directory: {err}", file=sys.stderr)
+                return EXIT_BAD_INPUT
 
-    native_timeout = supports_native_timeout(binary)
-    web_theme = bool(args.theme) and supports_web_theme(binary)
-    if args.theme and not web_theme:
-        print(
-            "Note: this schemaui build has no --web-theme, so the stylesheet "
-            "was not applied. Upgrade schemaui-cli to 0.16+ to theme the form.",
-            file=sys.stderr,
-        )
-    if args.timeout > 0 and not native_timeout:
-        print(
-            f"Note: this schemaui build has no --timeout, so the {args.timeout}s "
-            "deadline is enforced by the wrapper and the form shows no countdown. "
-            "Upgrade schemaui-cli to 0.13.1+ to see the remaining time.",
-            file=sys.stderr,
-        )
-
-    code, announced = run_session(
-        build_command(binary, args, schema, answer, args.port, native_timeout, web_theme),
-        args,
-        answer,
-        native_timeout,
-    )
+    # The engine reads stdin before binding. Retain it only when a port retry is possible.
+    replay = sys.stdin.buffer.read() if args.port and "-" in (args.schema, args.config) else None
+    code, announced = run_session(build_command(binary, args, args.port), args, replay)
     if code == EXIT_SESSION_FAILED and not announced and args.port != 0:
         print(
             f"Port {args.port} unavailable; retrying with a random free port.",
             file=sys.stderr,
         )
-        code, _ = run_session(
-            build_command(binary, args, schema, answer, 0, native_timeout, web_theme),
-            args,
-            answer,
-            native_timeout,
-        )
-
-    if code == EXIT_OK:
-        try:
-            payload = answer.read_text(encoding="utf-8")
-        except OSError:
-            payload = ""
-            code = EXIT_SESSION_FAILED
-        if not args.stdout_echo and payload:
-            print(payload, end="" if payload.endswith("\n") else "\n", flush=True)
-        print(f"SCHEMAUI_RESULT={answer}", flush=True)
+        code, _ = run_session(build_command(binary, args, 0), args, replay)
     return code
 
 

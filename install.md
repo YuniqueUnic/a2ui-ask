@@ -1,14 +1,15 @@
 # Installing the schemaui engine
 
 `a2ui-ask` renders forms through the `schemaui` binary (from
-[`schemaui-cli`](https://github.com/YuniqueUnic/schemaui)). Everything below
-ends with a working `schemaui` on your `PATH` — pick whichever channel fits.
+[`schemaui-cli`](https://github.com/YuniqueUnic/schemaui)). The launchers
+require **schemaui-cli 0.10.0 or later**, with the `record-dir` command and
+`record:` endpoints.
 
 ## Fastest: the auto-installer (recommended for agents)
 
 These scripts detect your OS/architecture, resolve the latest `schemaui-cli`
 release, download the prebuilt binary, and verify the result. An agent can run
-them unattended the moment it hits exit code 3 (`schemaui not found`):
+them unattended the moment it hits exit code 3 (missing or incompatible engine):
 
 ```bash
 # macOS / Linux / FreeBSD
@@ -30,6 +31,11 @@ Options: `--method auto|download|brew|cargo` (sh) /
 `-Method auto|download|scoop|cargo` (ps1), `--source auto|github|gitee` /
 `-Source auto|github|gitee`, `--dir DIR` / `-Dir DIR` to change the install
 location (default `~/.local/bin` / `%LOCALAPPDATA%\Programs\schemaui\bin`).
+
+The installer runs `record-dir --help` on the executable it installed. If
+another executable takes precedence on `PATH`, the warning names both and tells
+you which directory to put first. For the Cargo method, set `CARGO_INSTALL_ROOT`
+to choose the root. Its default is `CARGO_HOME` or `~/.cargo`.
 
 ### Where the binary comes from
 
@@ -102,7 +108,7 @@ Extract, place `schemaui` / `schemaui.exe` on your `PATH`, done.
 ## Verify
 
 ```bash
-schemaui --help
+schemaui record-dir
 # smoke test a form:
 schemaui web --schema examples/env-schema.json --port 8787 -o answer.json
 ```
@@ -110,14 +116,10 @@ schemaui web --schema examples/env-schema.json --port 8787 -o answer.json
 ## Notes for agents
 
 - `scripts/ask.py` (and the sh/ps1 twins) exit with code **3** when the binary
-  is missing. Offer to run the auto-installer, then retry the form.
+  is missing or has no `record-dir` command. Offer to run the auto-installer,
+  then retry the form.
 - If an install stalls or fails, do not just retry it: re-run with the mirror
   pinned (`--source gitee` / `-Source gitee`). An unreachable github.com is the
   likeliest cause and the mirror is the fix.
 - If the binary lives somewhere unusual, point the scripts at it with
   `SCHEMAUI_BIN=/path/to/schemaui`.
-- The scripts only need the `web` subcommand, but the `x-visible-when` and
-  `x-multiline` hints the skill relies on need `schemaui-cli` **≥ 0.7.7**
-  (`schemaui` ≥ 0.13.0). Older engines ignore unknown `x-` keywords: the form
-  still runs, it just shows every field and single-line inputs. If a form looks
-  unstyled that way, the engine is the thing to upgrade.

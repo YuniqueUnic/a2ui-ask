@@ -20,7 +20,6 @@ import sys
 import threading
 import time
 import urllib.request
-from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -126,6 +125,11 @@ LAUNCHERS = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def isolate_records(tmp_path, monkeypatch):
+    monkeypatch.setenv("SCHEMAUI_HOME", str(tmp_path / "records"))
+
+
 # ---------------------------------------------------------------- unit tests
 
 
@@ -165,12 +169,6 @@ def test_lan_url_only_for_wildcard():
         assert "0.0.0.0" not in url
 
 
-def test_build_paths_layout():
-    schema, answer = ask.build_paths("Deploy Config", datetime(2026, 9, 16, 10, 15, 0))
-    assert schema == Path(".schemaui/schemas/deploy-config-20260916-101500.json")
-    assert answer == Path(".schemaui/answers/deploy-config-20260916-101500.json")
-
-
 def _namespace(**overrides) -> argparse.Namespace:
     """A Namespace with the defaults `build_command` cares about."""
     base = {
@@ -180,7 +178,8 @@ def _namespace(**overrides) -> argparse.Namespace:
         "description": None,
         "timeout": 300,
         "force": False,
-        "stdout_echo": False,
+        "schema": "s.json",
+        "output": ["a.json"],
         "theme": None,
     }
     base.update(overrides)
@@ -188,34 +187,12 @@ def _namespace(**overrides) -> argparse.Namespace:
 
 
 def _build(**overrides) -> list[str]:
-    return ask.build_command(
-        "schemaui",
-        _namespace(**overrides),
-        Path("s.json"),
-        Path("a.json"),
-        8787,
-        native_timeout=True,
-        web_theme=False,
-    )
+    return ask.build_command("schemaui", _namespace(**overrides), 8787)
 
 
-def test_build_command_passes_the_deadline_to_a_capable_engine():
+def test_build_command_passes_the_deadline():
     cmd = _build(timeout=90)
     assert cmd[cmd.index("--timeout") + 1] == "90"
-
-
-def test_build_command_omits_the_deadline_for_an_older_engine():
-    # A build without `--timeout` would abort on an unknown flag, so the flag
-    # must be dropped entirely and the wrapper's own timer used instead.
-    cmd = ask.build_command(
-        "schemaui",
-        _namespace(timeout=90),
-        Path("s.json"),
-        Path("a.json"),
-        8787,
-        native_timeout=False,
-    )
-    assert "--timeout" not in cmd
 
 
 def test_build_command_never_asks_for_an_instant_deadline():
@@ -224,81 +201,20 @@ def test_build_command_never_asks_for_an_instant_deadline():
     assert "--timeout" not in _build(timeout=0)
 
 
-def test_build_command_keeps_the_deadline_before_the_greedy_output_flag():
-    # `-o` swallows every following token, so a `--timeout` placed after it
-    # would be read as a second output path instead of a flag.
-    cmd = _build(timeout=90)
+def test_build_command_preserves_output_order_and_echoes_once():
+    cmd = _build(timeout=90, output=["out.yaml", "-", "record:deploy", "-"])
+    assert cmd[cmd.index("-o"):] == ["-o", "out.yaml", "-o", "-", "-o", "record:deploy"]
     assert cmd.index("--timeout") < cmd.index("-o")
 
 
-def test_build_command_passes_the_theme_to_a_capable_engine():
-    cmd = ask.build_command(
-        "schemaui",
-        _namespace(theme="theme.css"),
-        Path("s.json"),
-        Path("a.json"),
-        8787,
-        native_timeout=True,
-        web_theme=True,
-    )
+def test_build_command_passes_the_theme():
+    cmd = _build(theme="theme.css")
     assert cmd[cmd.index("--web-theme") + 1] == "theme.css"
-    # the theme flag rides before `-o`, which would swallow it otherwise
     assert cmd.index("--web-theme") < cmd.index("-o")
 
 
-def test_build_command_omits_the_theme_for_an_older_engine():
-    # Same discipline as `--timeout`: an unknown flag is a hard clap error on
-    # an old build, so the capability probe drops the flag instead.
-    cmd = ask.build_command(
-        "schemaui",
-        _namespace(theme="theme.css"),
-        Path("s.json"),
-        Path("a.json"),
-        8787,
-        native_timeout=True,
-        web_theme=False,
-    )
-    assert "--web-theme" not in cmd
-
-
 def test_build_command_sends_no_theme_flag_without_a_stylesheet():
-    assert "--web-theme" not in _build(web_theme=True)
-
-
-def test_supports_native_timeout_reads_the_help_output(tmp_path, monkeypatch):
-    # The positive fake is *this interpreter* running a tiny script, not a
-    # #!/bin/sh file: a shebang means nothing on Windows, where only PE
-    # executables can be spawned, and the probe would (correctly) report False
-    # for a file it cannot run at all. SCHEMAUI_BIN is the supported injection
-    # point, and "python script" passes through find_binary verbatim — that is
-    # the contract the probe has to honour.
-    fake = tmp_path / "fake_schemaui.py"
-    fake.write_text(
-        "import sys\n"
-        "print('Usage: schemaui web [OPTIONS]')\n"
-        "print('      --timeout <SECONDS>  abort the session after this long')\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("SCHEMAUI_BIN", f"{sys.executable} {fake}")
-    assert ask.supports_native_timeout(ask.find_binary()) is True
-
-    old = tmp_path / "old-schemaui"
-    old.write_text(
-        "#!/bin/sh\necho 'Usage: schemaui web [OPTIONS]'\necho '  -o, --output'\n",
-        encoding="utf-8",
-    )
-    old.chmod(0o755)
-    assert ask.supports_native_timeout(str(old)) is False
-
-
-def test_supports_native_timeout_survives_a_broken_binary(tmp_path: Path):
-    # The probe must not turn an unhelpful binary into a crash; falling back to
-    # the wrapper's own timer is always safe.
-    broken = tmp_path / "broken"
-    broken.write_text("#!/bin/sh\nexit 127\n", encoding="utf-8")
-    broken.chmod(0o755)
-    assert ask.supports_native_timeout(str(broken)) is False
-    assert ask.supports_native_timeout(str(tmp_path / "does-not-exist")) is False
+    assert "--web-theme" not in _build()
 
 
 # ----------------------------------------------------------------- e2e tests
@@ -404,6 +320,10 @@ def test_e2e_commit_writes_answer(tmp_path: Path, launcher: list[str]):
         assert proc.wait(timeout=15) == 0
     finally:
         proc.kill() if proc.poll() is None else None
+    record_dir = tmp_path / "records" / tmp_path.name
+    assert answer.parent == record_dir / "answers"
+    assert answer.name.startswith("deploy-config-")
+    assert read_json(record_dir / "schemas" / answer.name) == read_json(EXAMPLE_SCHEMA)
     assert read_json(answer) == ANSWER
 
 
@@ -688,7 +608,7 @@ def test_e2e_timeout_kills_session(tmp_path: Path, launcher: list[str]):
     read_until(proc, "SCHEMAUI_URL=")
     assert proc.wait(timeout=15) == ask.EXIT_TIMEOUT
     stderr = proc.stderr.read() if proc.stderr else ""
-    assert not list(tmp_path.glob(".schemaui/answers/*.json"))
+    assert not list((tmp_path / "records").glob("*/answers/*"))
     # The engine should have ended the session at its own deadline. If the
     # wrapper's backstop had to kill it instead, the user never saw a countdown
     # and the two messages differ -- so assert on which one was printed.
@@ -718,7 +638,7 @@ def test_e2e_timeout_is_announced_on_stderr(tmp_path: Path, launcher: list[str])
         encoding="utf-8",
     )
     try:
-        read_until(proc, "SCHEMAUI_URL=")
+        url = read_until(proc, "SCHEMAUI_URL=").strip().split("=", 1)[1]
         # The engine announces the budget right after the URL. A wrapper that
         # killed the process locally would never produce this line, so its
         # presence is also the proof that the flag was actually forwarded.
@@ -738,45 +658,70 @@ def test_e2e_timeout_is_announced_on_stderr(tmp_path: Path, launcher: list[str])
 
         text = "".join(seen)
         assert "closes automatically in 2m" in text, text
+        drive_session(url, ANSWER)
+        assert proc.wait(timeout=15) == 0
     finally:
         proc.kill() if proc.poll() is None else None
 
 
 @needs_binary
-def test_e2e_stdin_schema_is_persisted(tmp_path: Path):
+@pytest.mark.parametrize("launcher", [
+    *LAUNCHERS,
+    pytest.param([PWSH, "-NoProfile", "-File", str(ROOT / "scripts/ask.ps1")], marks=needs_pwsh, id="powershell"),
+])
+@pytest.mark.parametrize("destinations", [
+    pytest.param([], id="default-record"),
+    pytest.param(["-"], id="stdout"),
+    pytest.param(["out dir/answer.json"], id="file"),
+    pytest.param(["out dir/answer.yaml", "record:other/inline-question", "-"], id="combined-yaml"),
+])
+def test_e2e_stdin_output_destinations(tmp_path: Path, launcher, destinations):
+    command = [*launcher, "--schema", "-", "--port", "0", "--no-open"]
+    for dest in destinations:
+        command += ["--output", dest]
     proc = subprocess.Popen(
-        [
-            sys.executable,
-            str(PY_SCRIPT),
-            "--schema",
-            "-",
-            "--topic",
-            "Inline Question",
-            "--port",
-            "0",
-            "--no-open",
-        ],
-        cwd=tmp_path,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        encoding="utf-8",
+        command, cwd=tmp_path, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, encoding="utf-8",
     )
+    assert proc.stdin is not None
     proc.stdin.write(EXAMPLE_SCHEMA.read_text(encoding="utf-8"))
     proc.stdin.close()
     try:
         url = read_until(proc, "SCHEMAUI_URL=").strip().split("=", 1)[1]
         drive_session(url, ANSWER)
-        assert proc.wait(timeout=15) == 0
+        assert proc.wait(timeout=15) == 0, proc.stderr.read()
+        output = proc.stdout.read()
     finally:
-        proc.kill() if proc.poll() is None else None
-    schemas = list(tmp_path.glob(".schemaui/schemas/inline-question-*.json"))
-    assert len(schemas) == 1
-    assert read_json(schemas[0])["title"] == "Deployment Environment"
-    answers = list(tmp_path.glob(".schemaui/answers/inline-question-*.json"))
-    assert len(answers) == 1
-    assert read_json(answers[0]) == ANSWER
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert output.count("prod") == 1, output
+    home = tmp_path / "records"
+    explicit_record = "record:other/inline-question" in destinations
+    if explicit_record or not destinations:
+        directory, topic = ("other", "inline-question") if explicit_record else (tmp_path.name, "question")
+        extension = "yaml" if explicit_record else "json"
+        answers = list((home / directory / "answers").glob(f"{topic}-*.{extension}"))
+        assert len(answers) == 1
+        answer = answers[0]
+        if explicit_record:
+            saved = answer.read_text(encoding="utf-8").strip()
+            assert "environment: prod" in saved and saved in output
+            assert answer.read_bytes() == (tmp_path / "out dir/answer.yaml").read_bytes()
+        else:
+            assert read_json(answer) == ANSWER
+        assert read_json(home / directory / "schemas" / answer.with_suffix(".json").name) == read_json(EXAMPLE_SCHEMA)
+    else:
+        assert not home.exists()
+        answer = Path(destinations[0]) if destinations[0] != "-" else None
+    if "out dir/answer.json" in destinations:
+        assert read_json(tmp_path / "out dir/answer.json") == ANSWER
+    for marker in ("SCHEMAUI_ANSWER", "SCHEMAUI_RESULT"):
+        if answer is None:
+            assert marker not in output
+        else:
+            marked = [Path(line.split("=", 1)[1]) for line in output.splitlines() if line.startswith(f"{marker}=")]
+            assert marked == [answer]
 
 
 @needs_binary
@@ -862,7 +807,7 @@ def test_rejected_schema_exits_6_without_port_retry(tmp_path: Path, launcher: li
     assert "retrying with a random free port" not in result.stderr + result.stdout
     assert "rejected the schema or --config" in result.stderr
     assert "SCHEMAUI_URL=" not in result.stdout
-    assert not list(tmp_path.glob(".schemaui/answers/*.json"))
+    assert not list((tmp_path / "records").glob("*/answers/*"))
 
 
 @needs_binary
@@ -873,9 +818,10 @@ def test_busy_port_retries_on_a_random_port(tmp_path: Path, launcher: list[str])
         held.listen()
         port = held.getsockname()[1]
         result = subprocess.run(
-            [*launcher, "--schema", str(EXAMPLE_SCHEMA), "--port", str(port)]
+            [*launcher, "--schema", "-", "--port", str(port)]
             + ["--no-open", "--timeout", "2"],
             cwd=tmp_path,
+            input=EXAMPLE_SCHEMA.read_text(encoding="utf-8"),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -883,10 +829,11 @@ def test_busy_port_retries_on_a_random_port(tmp_path: Path, launcher: list[str])
         )
     # Retried, came up on another port, then the session timed out (4).
     assert "retrying with a random free port" in result.stderr + result.stdout
-    assert "SCHEMAUI_URL=" in result.stdout
+    assert "SCHEMAUI_URL=" in result.stdout, result.stderr
     assert result.returncode == ask.EXIT_TIMEOUT, result.stderr
 
 
+@needs_binary
 def test_missing_schema_exits_6(tmp_path: Path):
     result = subprocess.run(
         [sys.executable, str(PY_SCRIPT), "--schema", "nope.json", "--no-open"],

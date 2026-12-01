@@ -4,8 +4,7 @@
 
 当 Claude Code、Codex、Cursor 或任何 agent 需要你选选项、填结构化配置
 时，`a2ui-ask` 会弹出一张**真正的浏览器表单**——带校验、带默认值、带多
-选——而不是刷屏的纯文本提问。你的答案会落盘成带时间戳的 JSON 文件，你 和 agent
-之后都能随时回顾。
+选。默认情况下，工作区按时间保存问题和答案，你和 agent 都可以再查。
 
 [English](./README.md) | [中文文档](./README.ZH.md)
 
@@ -45,8 +44,10 @@ Agent 的工具调用跑在**没有 TTY** 的子进程里——终端提示符�
 1. **用浏览器表单，不用终端。** Agent 在本地拉起一个 Web UI(以
    [schemaui](https://github.com/YuniqueUnic/schemaui) 为引擎),绑定
    `0.0.0.0`,桌面、手机、SSH 隧道、IDE 端口转发都能访问。
-2. **答案写文件，不只打 stdout。** 答案持久化到
-   `.schemaui/answers/<主题>-<时间戳>.json`——每个决策都有审计轨迹。
+2. **按工作区保存问答。** schemaui 默认保存问题和答案，用标题或 schema
+   文件名作为主题。运行 `schemaui record-dir` 可查看目录，下一次用
+   `--config record:<主题>` 可预填上次的答案。只想看标准输出时，用
+   `--output -`。记录根目录由 `SCHEMAUI_HOME` 指定。
 
 ```text
 Agent 进程                      你的浏览器 (任何设备)
@@ -59,7 +60,7 @@ Agent 进程                      你的浏览器 (任何设备)
 │              │               │                  │
 │              │  3. 你填表    │  实时校验        │
 │ 4. 读答案    │◄──────────────│  Save & Exit     │
-│   文件       │  JSON 落盘    │                  │
+│   文件       │  保存答案     │                  │
 │ 5. 继续干活  │               │                  │
 └──────────────┘               └──────────────────┘
 ```
@@ -139,7 +140,7 @@ python3 scripts/ask.py \
 
 1. 脚本打印 `SCHEMAUI_URL=http://127.0.0.1:8787/` 并自动打开浏览器。
 2. 你在表单里改 (实时校验),点 **Save & Exit**。
-3. 答案 JSON 打印到 stdout，同时持久化到 `.schemaui/answers/`。
+3. 标准输出会显示答案，`SCHEMAUI_RESULT` 给出已保存的文件路径。
 
 这就是完整闭环。之后 agent 每次需要做决策都会跑同一条命令——你看到的
 是表单，而不是连环追问。

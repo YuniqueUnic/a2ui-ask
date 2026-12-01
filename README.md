@@ -6,8 +6,8 @@
 Give your AI agent a real UI. When Claude Code, Codex, Cursor, or any other
 agent needs you to pick options or fill in structured config, `a2ui-ask` pops
 open a **real browser form** — with validation, defaults, and multi-select —
-instead of a wall of chat text. Your answers land in a versioned JSON file both
-you and the agent can re-read later.
+instead of a wall of chat text. By default, your workspace keeps a timestamped
+copy of each question and answer for you and the agent to read again.
 
 [English](./README.md) | [中文文档](./README.ZH.md)
 
@@ -50,9 +50,11 @@ into chat scroll away and can't be audited.
    ([schemaui](https://github.com/YuniqueUnic/schemaui) as the engine) bound to
    `0.0.0.0`, reachable from your desktop, phone, SSH tunnel, or IDE
    port-forward.
-2. **File output, not stdout.** Answers persist to
-   `.schemaui/answers/<topic>-<timestamp>.json` — a built-in audit trail of
-   every decision the agent asked about.
+2. **Workspace records.** By default, schemaui archives the question and answer
+   under a topic derived from the title or schema filename. Find the files with
+   `schemaui record-dir`, or prefill a follow-up with `--config record:<topic>`.
+   Choose `--output -` for stdout only. Set `SCHEMAUI_HOME` to choose the record
+   root.
 
 ```text
 Agent process                     Your browser (any device)
@@ -65,7 +67,7 @@ Agent process                     Your browser (any device)
 │ chat         │                 │                  │
 │              │  3. you fill in │  live validation │
 │ 4. reads the │◄────────────────│  Save & Exit     │
-│ answer file  │  JSON written   │                  │
+│ answer file  │  answer saved   │                  │
 │ 5. continues │                 │                  │
 └──────────────┘                 └──────────────────┘
 ```
@@ -147,7 +149,7 @@ python3 scripts/ask.py \
 1. The script prints `SCHEMAUI_URL=http://127.0.0.1:8787/` and opens your
    browser.
 2. You edit the form (live validation) and click **Save & Exit**.
-3. The answer JSON prints to stdout and persists to `.schemaui/answers/`.
+3. The answer prints to stdout. `SCHEMAUI_RESULT` gives the saved answer's path.
 
 That's the whole loop. From now on your agent runs the same command whenever it
 needs a decision — you get a form instead of an interrogation.

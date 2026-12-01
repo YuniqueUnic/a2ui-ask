@@ -17,16 +17,18 @@ a browser form, not chat:
    `checkbox`, `mermaid`; `x-multiline`; figures via `x-content` and
    `x-options`) as `SKILL.md` describes.
 2. Run
-   `python3 <a2ui-ask>/scripts/ask.py --schema - --topic <slug> --title "…" --timeout 600`
+   `python3 <a2ui-ask>/scripts/ask.py --schema - --output record:<topic> --title "…" --timeout 600`
    with the schema on stdin (`ask.sh` / `ask.ps1` take the same flags). Never
    use a terminal prompt: you have no TTY.
 3. In the same message, tell the user the printed `SCHEMAUI_URL`, the time
-   budget, and that answers go to `.schemaui/answers/`.
-4. Block until the script exits. Exit 0: read the answer file it names. Exit 6:
-   fix the schema from the error and rerun. Exit 3: offer
-   `bash <a2ui-ask>/scripts/install.sh` (`--source gitee` behind a blocked
-   github.com). Other exits: ask the same questions in one plain-text message,
-   take a JSON reply, and save it to
-   `.schemaui/answers/<topic>-manual-<YYYYMMDD-HHMMSS>.json`.
-5. Before asking, check the code and `.schemaui/answers/`; pass a relevant past
-   answer as `--config`.
+   budget, and the `SCHEMAUI_ANSWER` path when printed.
+4. Block until the script exits. Exit 0: read the submitted answer from the
+   named file or stdout. Exit 6: fix the schema from the error and rerun. Exit
+   3: offer `bash <a2ui-ask>/scripts/install.sh` (`--source gitee` behind a
+   blocked github.com). Other exits: ask the same questions in one plain-text
+   message, collect the reply, and save recorded answers under
+   `"$(schemaui record-dir)/answers"` using the topic, timestamp, and reply
+   format. For stdout-only questions keep the reply in chat.
+5. Before asking, check the code and prior records. Use
+   `--config record:<topic>` to prefill the latest answer or
+   `--schema record:<topic>` to repeat the question.
